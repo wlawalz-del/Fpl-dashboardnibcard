@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FPL Mini-League Dashboard</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+  <link rel="icon" href="data:,">
+  <style>
+    .card{ @apply bg-white rounded-xl shadow p-4;}
+    .stat{ @apply text-sm text-gray-500;}
+  </style>
+</head>
+<body class="bg-gray-50 text-gray-900">
+  <div class="max-w-6xl mx-auto px-4 sm:px-6 py-6">
+    <!-- Header -->
+    <div class="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between mb-6">
+      <div>
+        <h1 class="text-2xl font-bold">FPL Mini-League Dashboard</h1>
+        <p class="text-gray-600">Live glance at standings & weekly highs for your league.</p>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <label class="text-sm font-medium">League ID</label>
+        <input id="leagueId" class="border rounded-lg px-3 py-2 w-36" value="543395" />
+        <label class="text-sm font-medium">Gameweek</label>
+        <input id="gwInput" class="border rounded-lg px-3 py-2 w-20" type="number" min="1" max="38" placeholder="e.g. 1">
+        <button id="loadBtn" class="bg-emerald-600 text-white px-4 py-2 rounded-lg">Load</button>
+      </div>
+    </div>
+
+    <!-- KPIs -->
+    <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6">
+      <div class="card">
+        <div class="stat">League Leader</div>
+        <div id="leaderName" class="text-lg font-semibold">—</div>
+        <div id="leaderPoints" class="text-gray-700">— pts</div>
+      </div>
+      <div class="card">
+        <div class="stat">Best GW Score</div>
+        <div id="bestGwName" class="text-lg font-semibold">—</div>
+        <div id="bestGwPoints" class="text-gray-700">— pts</div>
+      </div>
+      <div class="card">
+        <div class="stat">Worst GW Score</div>
+        <div id="worstGwName" class="text-lg font-semibold">—</div>
+        <div id="worstGwPoints" class="text-gray-700">— pts</div>
+      </div>
+    </div>
+
+    <!-- Charts -->
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-6">
+      <div class="card"><div class="stat mb-2">Top 10 — Overall Points</div><canvas id="overallChart" height="220"></canvas></div>
+      <div class="card"><div class="stat mb-2">Top 10 — GW Points (live)</div><canvas id="gwChart" height="220"></canvas></div>
+    </div>
+
+    <!-- Controls -->
+    <div class="flex items-center gap-3 mb-3">
+      <input id="search" placeholder="Search manager or team…" class="border rounded-lg px-3 py-2 w-full sm:w-80">
+      <button id="refreshBtn" class="px-3 py-2 rounded-lg border">Refresh</button>
+    </div>
+
+    <!-- Table -->
+    <div class="card overflow-x-auto">
+      <table class="min-w-full text-sm" id="tbl">
+        <thead>
+          <tr class="[&>th]:px-3 [&>th]:py-2 text-left text-gray-500">
+            <th>Rank</th>
+            <th>Manager</th>
+            <th>Team</th>
+            <th class="cursor-pointer" data-sort="total">Overall Points ⬍</th>
+            <th class="cursor-pointer" data-sort="event_total">GW Points ⬍</th>
+          </tr>
+        </thead>
+        <tbody id="tbody" class="[&>tr>td]:px-3 [&>tr>td]:py-2"></tbody>
+      </table>
+      <div id="footnote" class="text-xs text-gray-500 mt-2"></div>
+    </div>
+
+    <p class="text-xs text-gray-400 mt-6">
+      Tip: the GW points are “live” during the gameweek and finalize after the last match (bonus/autosubs applied).
+    </p>
+  </div>
+
+  <script>
+    // --- helpers ---
+    const $ = sel => document.querySelector(sel);
+    const apiStandings = (leagueId, page=1) =>
+      `https://fantasy.premierleague.com/api/leagues-classic/${leagueId}/standings/?page_new_entries=1&page_standings=${page}&phase=1`;
+
+    let overallChart, gwChart, currentResults = [];
+
+    async function fetchAllStandings(leagueId){
+      // only one page for <50 teams; paginate just in case
+      let page=1, results=[], more=true;
+      while(more){
+        const r = await fetch(apiStandings(leagueId, page), { headers: { 'cache-control':'no-cache' }});
+        if(!r.ok) throw new Error('FPL API error ' + r.status);
+        const json = await r.json();
+        const chunk = (json?.standings?.results)||[];
+        results = results.concat(chunk);
+        const hasMore = json?.standings?.has_next; // FPL returns has_next when more pages exist
+        page++; more = !!hasMore;
+        if(!hasMore) break;
+      }
+      return results;
+    }
+
+    function renderKpis(results){
+      // sorted by overall points already; safeguard sort
+      const sortedOverall = [...results].sort((a,b)=>b.total-a.total);
+      const leader = sortedOverall[0];
+      $('#leaderName').textContent = `${leader.player_name}`;
+      $('#leaderPoints').textContent = `${leader.total} pts`;
+
+      const sortedGW = [...results].sort((a,b)=>b.event_total-a.event_total);
+      const best = sortedGW[0], worst = sortedGW[sortedGW.length-1];
+      $('#bestGwName').textContent = best ? `${best.player_name}` : '—';
+      $('#bestGwPoints').textContent = best ? `${best.event_total} pts` : '—';
+      $('#worstGwName').textContent = worst ? `${worst.player_name}` : '—';
+      $('#worstGwPoints').textContent = worst ? `${worst.event_total} pts` : '—';
+    }
+
+    function makeBar(ctx, labels, data, title, color='#10b981'){
+      const ds = {
+        label: title,
+        data,
+        borderRadius: 6,
+        backgroundColor: color
+      };
+      return new Chart(ctx, {
+        type: 'bar',
+        data: { labels, datasets: [ds] },
+        options: {
+          responsive: true,
+          plugins: { legend: { display:false } },
+          scales: { x: { ticks: { maxRotation: 0, autoSkip: false } }, y: { beginAtZero: true } }
+        }
+      });
+    }
+
+    function renderCharts(results){
+      const topOverall = [...results].sort((a,b)=>b.total-a.total).slice(0,10);
+      const topGW = [...results].sort((a,b)=>b.event_total-a.event_total).slice(0,10);
+      overallChart && overallChart.destroy();
+      gwChart && gwChart.destroy();
+      overallChart = makeBar($('#overallChart'), topOverall.map(x=>x.player_name), topOverall.map(x=>x.total), 'Overall', '#6366f1');
+      gwChart = makeBar($('#gwChart'), topGW.map(x=>x.player_name), topGW.map(x=>x.event_total), 'GW', '#10b981');
+    }
+
+    function renderTable(results){
+      const q = ($('#search').value||'').toLowerCase();
+      const rows = results.filter(r=>{
+        return (r.player_name?.toLowerCase().includes(q) || r.entry_name?.toLowerCase().includes(q));
+      }).map(r=>`
+        <tr class="border-t">
+          <td>${r.rank}</td>
+          <td>${r.player_name}</td>
+          <td class="text-gray-600">${r.entry_name}</td>
+          <td class="font-semibold">${r.total}</td>
+          <td>${r.event_total}</td>
+        </tr>
+      `).join('');
+      $('#tbody').innerHTML = rows || `<tr><td colspan="5" class="py-6 text-center text-gray-500">No matches</td></tr>`;
+      const updated = new Date().toLocaleString();
+      $('#footnote').textContent = `Updated: ${updated} • Managers: ${results.length}`;
+    }
+
+    function sortBy(field){
+      currentResults.sort((a,b)=> (b[field]??0) - (a[field]??0));
+      renderKpis(currentResults);
+      renderCharts(currentResults);
+      renderTable(currentResults);
+    }
+
+    async function load(){
+      const leagueId = $('#leagueId').value.trim();
+      const gw = parseInt($('#gwInput').value || '0', 10);
+      $('#loadBtn').disabled = true; $('#refreshBtn').disabled = true;
+      try{
+        const results = await fetchAllStandings(leagueId);
+        // results already have: rank, player_name, entry_name, total (overall), event_total (GW)
+        currentResults = results.map(r=>({
+          rank: r.rank, player_name: r.player_name, entry_name: r.entry_name,
+          total: r.total, event_total: r.event_total
+        }));
+        // NOTE: gw input is only cosmetic here; standings endpoint always reflects the current GW live points.
+        renderKpis(currentResults);
+        renderCharts(currentResults);
+        renderTable(currentResults);
+      }catch(e){
+        alert('Failed to load league: ' + e.message);
+      }finally{
+        $('#loadBtn').disabled = false; $('#refreshBtn').disabled = false;
+      }
+    }
+
+    // events
+    $('#loadBtn').addEventListener('click', load);
+    $('#refreshBtn').addEventListener('click', load);
+    $('#search').addEventListener('input', ()=>renderTable(currentResults));
+    document.querySelectorAll('th[data-sort]').forEach(th=>{
+      th.addEventListener('click', ()=> sortBy(th.dataset.sort));
+    });
+
+    // auto-load default league on open
+    load();
+  </script>
+</body>
+</html>
